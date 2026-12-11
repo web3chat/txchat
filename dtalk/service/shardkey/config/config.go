@@ -22,8 +22,29 @@ type Config struct {
 	SMS        *SMS
 	Code       *Code
 	Security   *Security
+	Account    *Account
+	Chain      *Chain
 	// APIKeys 客户端标识 -> 固定令牌；为空时拒绝所有业务请求（fail closed）
 	APIKeys map[string]string
+}
+
+// Chain 阶段 2：outbox 后台写链配置。
+type Chain struct {
+	RPC        string
+	ChainID    int64
+	ParaTitle  string
+	FunderKey  string
+	FundAmount int64
+}
+
+// Account 中心化账号/助记词托管配置。
+type Account struct {
+	// PhonePepper 手机号 HMAC-SHA256 的 pepper，必须由环境变量注入。
+	PhonePepper string
+	// KEK 32 字节 hex/base64，仅用于开发/测试；生产环境请接 KMS。
+	KEK string
+	// MnemonicBits 默认 128（12 个单词）。
+	MnemonicBits int
 }
 
 type HttpServer struct {
@@ -100,6 +121,8 @@ func Default() *Config {
 			LockDuration:  xtime.Duration(10 * time.Minute),
 		},
 		Security: &Security{},
+		Account:  &Account{MnemonicBits: 128},
+		Chain:    &Chain{ChainID: 2999, ParaTitle: "user.p.szhtest.", FundAmount: 2000000},
 		APIKeys:  map[string]string{},
 	}
 }

@@ -5,11 +5,13 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 
 	dtalkauth "github.com/web3chat/txchat/dtalk/pkg/auth"
+	accountsvc "github.com/web3chat/txchat/dtalk/service/account/service"
 	"github.com/web3chat/txchat/dtalk/service/shardkey/config"
 	"github.com/web3chat/txchat/dtalk/service/shardkey/internal/service"
 	"github.com/web3chat/txchat/dtalk/service/shardkey/internal/store"
@@ -43,12 +45,31 @@ func errorResponse(message string, data interface{}) APIResponse {
 }
 
 // RegisterRoutes 注册路由。
-func RegisterRoutes(r *gin.Engine, cfg *config.Config, smsService *service.SMSService, shardStore *store.ShardStore, bindingStore *store.BindingStore) {
+func RegisterRoutes(r *gin.Engine, cfg *config.Config, smsService *service.SMSService, shardStore *store.ShardStore, bindingStore *store.BindingStore, accountService *accountsvc.Service) {
 	r.GET("/api/v1/health", healthHandler())
 	r.HEAD("/api/v1/health", healthHandler())
 
 	api := r.Group("/api/v1", apiKeyAuthMiddleware(cfg.APIKeys))
 	{
+		// 中心化账号：短信验证后由后台生成并托管链账号助记词，返回链地址作为账号 ID。
+		api.POST("/account/login", accountLoginHandler(smsService, accountService))
+		// 用当前 FZM-SIGNATURE 换新的认证 token（120 秒有效，App 需定时刷新）。
+		api.POST("/account/auth-token", accountAuthTokenHandler(accountService))
+		// 注销账号（应用商店/PIPL 要求）：清除资料、托管密钥、消息公钥与好友关系。
+		api.POST("/account/delete", accountDeleteHandler(accountService))
+
+		// 阶段 2：好友/资料 DB 权威，outbox 异步写链
+		api.POST("/friend/list", friendListHandler(accountService))
+		api.POST("/friend/add", friendAddHandler(accountService))
+		api.POST("/friend/delete", friendDeleteHandler(accountService))
+		api.POST("/friend/search", friendSearchHandler(accountService))
+		api.POST("/profile/get", profileGetHandler(accountService))
+		api.POST("/profile/update", profileUpdateHandler(accountService))
+
+		// 阶段 4：客户端消息身份公钥（私钥不上传，后台签发地址绑定证书）
+		api.POST("/keys/register", messageKeyRegisterHandler(accountService))
+		api.POST("/keys/get", messageKeyGetHandler(accountService))
+
 		api.POST("/send-code", sendCodeHandler(smsService))
 		api.POST("/verify-code", verifyCodeHandler(smsService))
 		api.POST("/store-shard", storeShardHandler(smsService, shardStore, bindingStore))
@@ -123,9 +144,297 @@ func verifyAddressSignature(c *gin.Context, addr string) error {
 	return nil
 }
 
+type AccountLoginRequest struct {
+	Phone   string `json:"phone" binding:"required"`
+	Code    string `json:"code" binding:"required"`
+	Area    string `json:"area"`
+	Purpose string `json:"purpose" binding:"omitempty,oneof=login backup"`
+}
+
+// accountLoginHandler 中心化登录/注册：验证码校验通过后，由后台生成并托管助记词。
+// 返回的 user_id 即链地址（类似微信号），App 用它作为账号 ID；不返回助记词/私钥。
+func accountLoginHandler(smsService *service.SMSService, accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if accountService == nil {
+			c.JSON(http.StatusServiceUnavailable, errorResponse("account service not configured", nil))
+			return
+		}
+		var req AccountLoginRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse("Invalid request format", nil))
+			return
+		}
+		purpose := req.Purpose
+		if purpose == "" {
+			purpose = "login"
+		}
+		valid, err := smsService.VerifyCodeWithPurpose(req.Phone, req.Code, purpose)
+		if err != nil || !valid {
+			c.JSON(http.StatusBadRequest, errorResponse("Invalid verification code or purpose mismatch", gin.H{"phone": req.Phone}))
+			return
+		}
+		acc, isNew, err := accountService.RegisterOrGet(req.Phone, req.Area)
+		if err != nil {
+			logrus.WithError(err).WithField("phone", maskPhone(req.Phone)).Error("account register/login failed")
+			c.JSON(http.StatusInternalServerError, errorResponse("Failed to register or login", nil))
+			return
+		}
+		token, err := accountService.SignAuthToken(acc.UserID)
+		if err != nil {
+			logrus.WithError(err).WithField("user_id", acc.UserID).Error("sign auth token failed")
+			c.JSON(http.StatusInternalServerError, errorResponse("Failed to sign auth token", nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("login success", gin.H{
+			"user_id":       acc.ChatAddress,
+			"chat_address":  acc.ChatAddress,
+			"is_new":        isNew,
+			"fzm_signature": token,
+		}))
+	}
+}
+
+// accountDeleteHandler 注销账号。需要登录态（FZM-SIGNATURE），成功后账号立即失效。
+func accountDeleteHandler(accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		userID, ok := currentUserID(c, accountService)
+		if !ok {
+			return
+		}
+		if err := accountService.DeleteAccount(userID); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse(err.Error(), nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("ok", gin.H{}))
+	}
+}
+
+// accountAuthTokenHandler 用当前有效的 FZM-SIGNATURE 换新的认证 token（120 秒）。
+func accountAuthTokenHandler(accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if accountService == nil {
+			c.JSON(http.StatusServiceUnavailable, errorResponse("account service not configured", nil))
+			return
+		}
+		sig := strings.TrimSpace(c.GetHeader("FZM-SIGNATURE"))
+		if sig == "" {
+			c.JSON(http.StatusUnauthorized, errorResponse("missing signature", nil))
+			return
+		}
+		// 允许 App 离线较久后用旧签名换新 token（7 天内），避免每次冷启动都要短信登录
+		addr, err := dtalkauth.NewDefaultApiAuthenticator().AuthWithMaxAge(sig, 7*24*time.Hour)
+		if err != nil {
+			c.JSON(http.StatusUnauthorized, errorResponse("invalid or expired signature", nil))
+			return
+		}
+		token, err := accountService.SignAuthTokenByAddress(addr)
+		if err != nil {
+			logrus.WithError(err).WithField("address", addr).Error("refresh auth token failed")
+			c.JSON(http.StatusUnauthorized, errorResponse("account not found or key unavailable", nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("ok", gin.H{
+			"user_id":       addr,
+			"chat_address":  addr,
+			"fzm_signature": token,
+		}))
+	}
+}
+
+// currentUserID 用 FZM-SIGNATURE 解析当前登录用户。
+func currentUserID(c *gin.Context, accountService *accountsvc.Service) (string, bool) {
+	if accountService == nil {
+		c.JSON(http.StatusServiceUnavailable, errorResponse("account service not configured", nil))
+		return "", false
+	}
+	sig := strings.TrimSpace(c.GetHeader("FZM-SIGNATURE"))
+	if sig == "" {
+		c.JSON(http.StatusUnauthorized, errorResponse("missing signature", nil))
+		return "", false
+	}
+	addr, err := dtalkauth.NewDefaultApiAuthenticator().Auth(sig)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, errorResponse("invalid signature", nil))
+		return "", false
+	}
+	acc, err := accountService.GetAccountByChatAddress(addr)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, errorResponse("account not found", nil))
+		return "", false
+	}
+	return acc.UserID, true
+}
+
+type FriendAddRequest struct {
+	FriendAddress string `json:"friendAddress" binding:"required"`
+	Remark        string `json:"remark"`
+}
+
+func friendListHandler(accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		userID, ok := currentUserID(c, accountService)
+		if !ok {
+			return
+		}
+		friends, err := accountService.ListFriends(userID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, errorResponse("list friends failed", nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("ok", gin.H{"friends": friends}))
+	}
+}
+
+func friendAddHandler(accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		userID, ok := currentUserID(c, accountService)
+		if !ok {
+			return
+		}
+		var req FriendAddRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse("Invalid request format", nil))
+			return
+		}
+		view, isNew, err := accountService.AddFriend(userID, req.FriendAddress, req.Remark)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse(err.Error(), nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("ok", gin.H{"friend": view, "is_new": isNew}))
+	}
+}
+
+func friendDeleteHandler(accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		userID, ok := currentUserID(c, accountService)
+		if !ok {
+			return
+		}
+		var req FriendAddRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse("Invalid request format", nil))
+			return
+		}
+		if err := accountService.DeleteFriend(userID, req.FriendAddress); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse(err.Error(), nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("ok", gin.H{}))
+	}
+}
+
+func friendSearchHandler(accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if _, ok := currentUserID(c, accountService); !ok {
+			return
+		}
+		var req struct {
+			Address string `json:"address" binding:"required"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse("Invalid request format", nil))
+			return
+		}
+		view, err := accountService.SearchUser(req.Address)
+		if err != nil {
+			c.JSON(http.StatusNotFound, errorResponse("user not found", nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("ok", gin.H{"user": view}))
+	}
+}
+
+func profileGetHandler(accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		userID, ok := currentUserID(c, accountService)
+		if !ok {
+			return
+		}
+		profile, err := accountService.GetProfile(userID)
+		if err != nil {
+			c.JSON(http.StatusNotFound, errorResponse("profile not found", nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("ok", gin.H{"profile": profile}))
+	}
+}
+
+func profileUpdateHandler(accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		userID, ok := currentUserID(c, accountService)
+		if !ok {
+			return
+		}
+		var req struct {
+			Nickname string `json:"nickname"`
+			Avatar   string `json:"avatar"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse("Invalid request format", nil))
+			return
+		}
+		if err := accountService.UpdateProfile(userID, req.Nickname, req.Avatar); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse(err.Error(), nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("ok", gin.H{}))
+	}
+}
+
+func messageKeyRegisterHandler(accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		userID, ok := currentUserID(c, accountService)
+		if !ok {
+			return
+		}
+		var req struct {
+			DeviceID   string `json:"device_id"`
+			PubKey     string `json:"pub_key" binding:"required"`
+			KeyVersion int32  `json:"key_version"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse("Invalid request format", nil))
+			return
+		}
+		view, err := accountService.RegisterMessageKey(userID, req.DeviceID, req.PubKey, req.KeyVersion)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse(err.Error(), nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("ok", gin.H{"key": view}))
+	}
+}
+
+func messageKeyGetHandler(accountService *accountsvc.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		userID, ok := currentUserID(c, accountService)
+		if !ok {
+			return
+		}
+		var req struct {
+			Address string `json:"address" binding:"required"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse("Invalid request format", nil))
+			return
+		}
+		chainPubKey, keys, err := accountService.GetMessageKeys(userID, req.Address)
+		if err != nil {
+			c.JSON(http.StatusNotFound, errorResponse("message key not found", nil))
+			return
+		}
+		c.JSON(http.StatusOK, successResponse("ok", gin.H{
+			"chat_address":  strings.TrimSpace(req.Address),
+			"chain_pub_key": chainPubKey,
+			"keys":          keys,
+		}))
+	}
+}
+
 type SendCodeRequest struct {
 	Phone   string `json:"phone" binding:"required"`
-	Purpose string `json:"purpose" binding:"required,oneof=backup reset get delete"`
+	Purpose string `json:"purpose" binding:"required,oneof=backup reset get delete login"`
 }
 
 func sendCodeHandler(smsService *service.SMSService) gin.HandlerFunc {
@@ -136,7 +445,7 @@ func sendCodeHandler(smsService *service.SMSService) gin.HandlerFunc {
 			return
 		}
 		if _, ok := service.PurposeName(req.Purpose); !ok {
-			c.JSON(http.StatusBadRequest, errorResponse("Invalid purpose, must be one of: backup, reset, get, delete", nil))
+			c.JSON(http.StatusBadRequest, errorResponse("Invalid purpose, must be one of: backup, reset, get, delete, login", nil))
 			return
 		}
 		if err := smsService.SendVerificationCode(req.Phone, req.Purpose); err != nil {

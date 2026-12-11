@@ -113,5 +113,29 @@ func (d *defaultApiAuthenticator) Auth4EthAcc(token string) (string, error) {
 	// 使用 ethereum 库的 PubkeyToAddress 直接生成地址（最简洁的方法）
 	ethAddress := crypto.PubkeyToAddress(*dpub)
 	return strings.ToLower(ethAddress.Hex()), nil
-	 
+}
+
+// AuthWithMaxAge 校验 token 签名，但忽略默认 120 秒过期限制，
+// 仅拒绝签发时间超过 maxAge 的 token。用于 App 长时间离线后刷新认证 token：
+// 只要持有仍在 maxAge 内的旧签名，即可换新的 120 秒 token，无需重新短信登录。
+func (d *defaultApiAuthenticator) AuthWithMaxAge(token string, maxAge time.Duration) (string, error) {
+	apiRequest, err := NewApiRequestFromToken(token)
+	if err != nil {
+		return "", err
+	}
+	signatory, err := NewSignatoryFromMetadata(d.crypt, apiRequest.getMetadata())
+	if err != nil {
+		return "", err
+	}
+	if isMatch, err := signatory.match(apiRequest.getSignature(), apiRequest.getPublicKey()); !isMatch {
+		return "", ERR_SIGNATUREINVALID(err)
+	}
+	if maxAge > 0 && time.Since(time.UnixMilli(signatory.timestamp)) > maxAge {
+		return "", ERR_SIGNATUREEXPIRED
+	}
+	uid := address.PublicKeyToAddress(address.NormalVer, apiRequest.getPublicKey())
+	if uid == "" {
+		return "", ERR_UIDINVALID
+	}
+	return uid, nil
 }

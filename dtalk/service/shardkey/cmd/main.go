@@ -14,6 +14,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/web3chat/txchat/dtalk/pkg/redis"
+	accountsvc "github.com/web3chat/txchat/dtalk/service/account/service"
 	"github.com/web3chat/txchat/dtalk/service/shardkey/config"
 	"github.com/web3chat/txchat/dtalk/service/shardkey/internal/handler"
 	"github.com/web3chat/txchat/dtalk/service/shardkey/internal/service"
@@ -64,12 +65,24 @@ func main() {
 	shardStore := store.NewShardStore(db, cfg)
 	bindingStore := store.NewBindingStore(db)
 
+	accountService, err := buildAccountService(cfg)
+	if err != nil {
+		logrus.WithError(err).Fatal("init account service failed")
+	}
+	if accountService == nil {
+		logrus.Warn("account service not configured (ACCOUNT_PHONE_PEPPER/ACCOUNT_KEK empty); /account/login disabled")
+	} else {
+		defer accountService.Close()
+		// 阶段 2：异步消费 outbox，把好友/资料写链
+		accountService.StartChainWriter(context.Background())
+	}
+
 	r := gin.New()
 	r.Use(gin.LoggerWithFormatter(ginLogFormatter))
 	r.Use(gin.Recovery())
 	r.Use(corsMiddleware())
 
-	handler.RegisterRoutes(r, cfg, smsService, shardStore, bindingStore)
+	handler.RegisterRoutes(r, cfg, smsService, shardStore, bindingStore, accountService)
 
 	srv := &http.Server{
 		Addr:    cfg.HttpServer.Addr,
@@ -96,6 +109,38 @@ func main() {
 		logrus.WithError(err).Error("server shutdown failed")
 	}
 	logrus.Info("shardkey server exited")
+}
+
+func buildAccountService(cfg *config.Config) (*accountsvc.Service, error) {
+	if cfg.Account == nil {
+		return nil, nil
+	}
+	if cfg.Account.KEK == "" && cfg.Account.PhonePepper == "" {
+		return nil, nil
+	}
+	if cfg.Account.KEK == "" || cfg.Account.PhonePepper == "" {
+		return nil, fmt.Errorf("account config incomplete: need both ACCOUNT_KEK and ACCOUNT_PHONE_PEPPER")
+	}
+	charset := cfg.MySQL.Charset
+	if charset == "" {
+		charset = "utf8mb4"
+	}
+	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=%s&parseTime=True&loc=Local",
+		cfg.MySQL.User, cfg.MySQL.Pwd, cfg.MySQL.Host, cfg.MySQL.Port, cfg.MySQL.Db, charset)
+	accountCfg := accountsvc.Config{
+		MySQLDSN:     dsn,
+		PhonePepper:  cfg.Account.PhonePepper,
+		KEK:          cfg.Account.KEK,
+		MnemonicBits: cfg.Account.MnemonicBits,
+	}
+	if cfg.Chain != nil {
+		accountCfg.ChainRPC = cfg.Chain.RPC
+		accountCfg.ChainID = cfg.Chain.ChainID
+		accountCfg.ParaTitle = cfg.Chain.ParaTitle
+		accountCfg.FunderKey = cfg.Chain.FunderKey
+		accountCfg.FundAmount = cfg.Chain.FundAmount
+	}
+	return accountsvc.New(accountCfg)
 }
 
 func initLogger() {

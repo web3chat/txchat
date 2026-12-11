@@ -31,6 +31,7 @@ var validPurposes = map[string]string{
 	"reset":  "重置密钥分片",
 	"get":    "获取密钥分片",
 	"delete": "注销密钥分片",
+	"login":  "登录账号",
 }
 
 // PurposeName 返回用途的中文名，供 handler 校验/提示使用。
