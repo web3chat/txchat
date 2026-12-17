@@ -31,6 +31,8 @@ Expire = "30m"
 AppID = "${SUBMAIL_APP_ID}"
 AppKey = "${SUBMAIL_APP_KEY}"
 Signature = "${SUBMAIL_SIGNATURE}"
+# 赛邮模板 ID（sms/xsend 模板发送，模板变量 code/time）；为空时走下面的 content 模板
+TemplateID = "${SUBMAIL_TEMPLATE_ID}"
 Template = "您的验证码是：%s，用于%s，请在5分钟内使用。如非本人操作，请忽略。"
 
 [Code]

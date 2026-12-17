@@ -34,6 +34,7 @@ App 调用的接口（统一前缀 `/api/v1`，经 nginx 转发）：
 | `SHARDKEY_ENV` | `release`（默认，真实发短信）/ `debug`（mock 短信，只打日志） |
 | `SHARDKEY_ENCRYPT_KEY` | 分片密钥落库加密密钥；`envfill.sh` 会生成，生成后不要更换 |
 | `SUBMAIL_APP_ID` / `SUBMAIL_APP_KEY` / `SUBMAIL_SIGNATURE` | 赛邮短信 |
+| `SUBMAIL_TEMPLATE_ID` | 赛邮验证码模板 ID（走 `sms/xsend`，变量 `code`/`time`）；留空时走 `content` 模式 |
 | `SHARDKEY_IOS_APP_TOKEN` / `SHARDKEY_ANDROID_APP_TOKEN` | App 端 `X-App-Token` |
 
 `config.example.env` 一类包含真实短信凭证的文件**不要提交**；历史值应视为已泄露并轮换。

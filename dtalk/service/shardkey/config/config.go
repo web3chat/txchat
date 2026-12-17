@@ -66,7 +66,9 @@ type SMS struct {
 	AppID     string
 	AppKey    string
 	Signature string
-	// Template 验证码短信模板，%s 为验证码，%s 为用途
+	// TemplateID 赛邮模板 ID（sms/xsend 模板发送）；为空时走 content 模式
+	TemplateID string
+	// Template 验证码短信模板（content 模式），%s 为验证码，%s 为用途
 	Template string
 }
 

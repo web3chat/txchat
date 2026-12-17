@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -125,9 +126,44 @@ func (s *SMSService) VerifyCodeWithPurpose(phone, code, purpose string) (bool, e
 }
 
 // sendSMSWithPurpose 调用赛邮 API 发送验证码短信。
+// 配置了 TemplateID 时走模板发送（sms/xsend：project + vars），否则走 content 模式（sms/send）。
 func (s *SMSService) sendSMSWithPurpose(phone, code, purposeName string) error {
+	if s.cfg.SMS.TemplateID != "" {
+		minutes := int(time.Duration(s.cfg.Code.Expire).Minutes())
+		if minutes <= 0 {
+			minutes = 5
+		}
+		return s.sendSMSByTemplate(phone, s.cfg.SMS.TemplateID, map[string]string{
+			"code": code,
+			"time": strconv.Itoa(minutes),
+		})
+	}
 	content := fmt.Sprintf(s.cfg.SMS.Template, code, purposeName)
 	return s.sendSMS(phone, content)
+}
+
+// sendSMSByTemplate 使用赛邮模板发送（sms/xsend，模板变量 @var(code)/@var(time)）。
+func (s *SMSService) sendSMSByTemplate(phone, templateID string, vars map[string]string) error {
+	if s.cfg.Env != "release" {
+		logrus.WithFields(logrus.Fields{
+			"phone":    maskPhone(phone),
+			"template": templateID,
+			"vars":     vars,
+		}).Info("SMS mock (non-release env), not sent")
+		return nil
+	}
+	varsJSON, err := json.Marshal(vars)
+	if err != nil {
+		return fmt.Errorf("marshal sms vars failed: %w", err)
+	}
+	data := url.Values{}
+	data.Set("appid", s.cfg.SMS.AppID)
+	data.Set("to", phone)
+	data.Set("project", templateID)
+	data.Set("vars", string(varsJSON))
+	data.Set("sign_type", "normal")
+	data.Set("signature", s.cfg.SMS.AppKey)
+	return s.postSubmail("https://api-v4.mysubmail.com/sms/xsend", data)
 }
 
 // SendCustomSMS 发送自定义内容短信（用于把分片密钥发到本机）。
@@ -148,8 +184,6 @@ func (s *SMSService) sendSMS(phone, content string) error {
 		return nil
 	}
 
-	const apiURL = "https://api-v4.mysubmail.com/sms/send"
-
 	signature := s.cfg.SMS.Signature
 	if signature == "" {
 		signature = "验证码"
@@ -163,6 +197,11 @@ func (s *SMSService) sendSMS(phone, content string) error {
 	data.Set("sign_type", "normal")
 	data.Set("signature", s.cfg.SMS.AppKey)
 
+	return s.postSubmail("https://api-v4.mysubmail.com/sms/send", data)
+}
+
+// postSubmail 调用赛邮短信接口并校验返回 status。
+func (s *SMSService) postSubmail(apiURL string, data url.Values) error {
 	req, err := http.NewRequest("POST", apiURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return err
@@ -183,13 +222,18 @@ func (s *SMSService) sendSMS(phone, content string) error {
 	var result struct {
 		Status string `json:"status"`
 		Msg    string `json:"msg"`
+		Code   string `json:"code"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		// 不打印响应体，避免把服务商返回的敏感信息写进日志
 		return fmt.Errorf("parse sms response failed")
 	}
 	if result.Status != "success" {
-		return fmt.Errorf("SMS send failed: %s", result.Msg)
+		msg := result.Msg
+		if msg == "" {
+			msg = result.Code
+		}
+		return fmt.Errorf("SMS send failed: %s", msg)
 	}
 	return nil
 }

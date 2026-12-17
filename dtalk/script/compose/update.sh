@@ -172,7 +172,7 @@ for sName in "${MODULES[@]}"; do
 
   # shardkey 的密钥/短信/App Token 都在 .env 里，热更新时必须一并注入
   if [[ "${sName}" == "shardkey" ]]; then
-    for key in SHARDKEY_ENV SHARDKEY_ENCRYPT_KEY SUBMAIL_APP_ID SUBMAIL_APP_KEY SUBMAIL_SIGNATURE SHARDKEY_IOS_APP_TOKEN SHARDKEY_ANDROID_APP_TOKEN; do
+    for key in SHARDKEY_ENV SHARDKEY_ENCRYPT_KEY SUBMAIL_APP_ID SUBMAIL_APP_KEY SUBMAIL_SIGNATURE SUBMAIL_TEMPLATE_ID SHARDKEY_IOS_APP_TOKEN SHARDKEY_ANDROID_APP_TOKEN; do
       val="$(env_get "${key}" "${ENV_FILE}")"
       if [[ -n "${val}" ]]; then
         run_args+=(-e "${key}=${val}")
